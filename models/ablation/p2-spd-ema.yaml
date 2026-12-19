@@ -1,0 +1,40 @@
+# 消融：+P2 去 P5 + SPDConv + C2f_EMA（改动①+②+③）
+# 结构 = 主 yaml（yolov8s-spd-ema-p234.yaml），仅差损失层（NWD 由 --loss 控制）。
+# 完整方法 = 本 yaml + --loss nwd；消融第 4 行 = 本 yaml + --loss ciou。
+nc: 80  # 训练时由 data.yaml 的 names 覆盖
+scale: s
+scales:
+  s: [0.33, 0.50, 1024]  # [depth, width, max_channels] = 官方 YOLOv8s
+
+backbone:
+  # [from, repeats, module, args]
+  - [-1, 1, Conv, [64, 3, 2]]       # 0-P1/2
+  - [-1, 1, SPDConv, [128]]         # 1-P2/4   ★ 改动②
+  - [-1, 3, C2f, [128, True]]       # 2
+  - [-1, 1, SPDConv, [256]]         # 3-P3/8   ★ 改动②
+  - [-1, 6, C2f, [256, True]]       # 4
+  - [-1, 1, Conv, [512, 3, 2]]      # 5-P4/16
+  - [-1, 6, C2f, [512, True]]       # 6
+  - [-1, 1, SPPF, [512, 5]]         # 7-P4     ★ 改动①：去 P5
+
+head:
+  # ---------- 自顶向下：P4 -> P3 -> P2 ----------
+  - [-1, 1, nn.Upsample, [None, 2, "nearest"]]  # 8
+  - [[-1, 4], 1, Concat, [1]]                   # 9
+  - [-1, 3, C2f_EMA, [256]]                     # 10  ★ 改动③：Neck 用 C2f_EMA
+
+  - [-1, 1, nn.Upsample, [None, 2, "nearest"]]  # 11
+  - [[-1, 2], 1, Concat, [1]]                   # 12
+  - [-1, 3, C2f_EMA, [128]]                     # 13  ★ 改动③
+
+  # ---------- 自底向上：P2 -> P3 -> P4 ----------
+  - [-1, 1, Conv, [128, 3, 2]]                  # 14
+  - [[-1, 10], 1, Concat, [1]]                  # 15
+  - [-1, 3, C2f_EMA, [256]]                     # 16  ★ 改动③
+
+  - [-1, 1, Conv, [256, 3, 2]]                  # 17
+  - [[-1, 7], 1, Concat, [1]]                   # 18
+  - [-1, 3, C2f_EMA, [512]]                     # 19  ★ 改动③
+
+  # ★ 三个头：P2(13)、P3(16)、P4(19)
+  - [[13, 16, 19], 1, Detect, [nc]]

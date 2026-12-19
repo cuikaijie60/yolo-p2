@@ -1,0 +1,51 @@
+# YOLOv8s + SPDConv + P2去P5 + Neck C2f-EMA
+# 文件名必须带 yolov8s，Ultralytics 用它推断 scale='s'
+#
+# 相对官方 yolov8s.yaml 的四处差异（对应论文三项结构 + 头尺度）：
+#   1) Backbone 第 1、2 次下采样：Conv s=2  -> SPDConv（保住浅层空间信息）
+#   2) 删除 P5/32 的 Conv + C2f，SPPF 接到 P4/16（去掉大目标支路，抵消 P2 算力）
+#   3) Neck 四段 C2f 全部换成 C2f_EMA（只改 Neck）
+#   4) Detect 输入从 (P3,P4,P5) 改为 (P2,P3,P4)
+#
+# 通道写法仍用官方“未乘 width”的 64/128/256/512/1024。
+# scale=s 时 width=0.50，实际通道约为 32/64/128/256。
+
+nc: 80  # 训练时由 data.yaml 的 names 覆盖，VisDrone 一般为 10
+scale: s
+scales:
+  s: [0.33, 0.50, 1024]  # [depth, width, max_channels] = 官方 YOLOv8s
+
+backbone:
+  # [from, repeats, module, args]
+  # repeats 会乘 depth=0.33：3→1，6→2，与官方 YOLOv8s 一致
+
+  - [-1, 1, Conv, [64, 3, 2]]       # 0-P1/2   第一层仍用普通 stride=2（输入 3 通道，SPD 收益不大）
+  - [-1, 1, SPDConv, [128]]         # 1-P2/4   ★ 原 Conv s=2，改为 SPD，分辨率/2 但 4 个子像素进通道
+  - [-1, 3, C2f, [128, True]]       # 2        Backbone 保持原 C2f，shortcut=True
+  - [-1, 1, SPDConv, [256]]         # 3-P3/8   ★ 第二次浅层下采样同样用 SPD
+  - [-1, 6, C2f, [256, True]]       # 4        该层输出作为 Neck 的 P3 跳跃连接
+  - [-1, 1, Conv, [512, 3, 2]]      # 5-P4/16  深层仍用普通下采样（目标已较大，SPD 性价比低）
+  - [-1, 6, C2f, [512, True]]       # 6
+  - [-1, 1, SPPF, [512, 5]]         # 7-P4     ★ 原 7/8/9 为 P5 Conv+C2f+SPPF，这里砍掉 P5，SPPF 放在 P4
+
+head:
+  # ---------- 自顶向下：P4 -> P3 -> P2 ----------
+  - [-1, 1, nn.Upsample, [None, 2, "nearest"]]  # 8
+  - [[-1, 4], 1, Concat, [1]]                   # 9   与 backbone P3（层4）拼接
+  - [-1, 3, C2f_EMA, [256]]                     # 10  ★ Neck 用 C2f_EMA
+
+  - [-1, 1, nn.Upsample, [None, 2, "nearest"]]  # 11
+  - [[-1, 2], 1, Concat, [1]]                   # 12  与 backbone P2（层2）拼接  ★ 原版没有这一层
+  - [-1, 3, C2f_EMA, [128]]                     # 13  P2/4 小目标头（stride=4）
+
+  # ---------- 自底向上：P2 -> P3 -> P4 ----------
+  - [-1, 1, Conv, [128, 3, 2]]                  # 14
+  - [[-1, 10], 1, Concat, [1]]                  # 15
+  - [-1, 3, C2f_EMA, [256]]                     # 16  P3/8
+
+  - [-1, 1, Conv, [256, 3, 2]]                  # 17
+  - [[-1, 7], 1, Concat, [1]]                   # 18  与 SPPF(P4) 拼接；不再 concat 已删除的 P5
+  - [-1, 3, C2f_EMA, [512]]                     # 19  P4/16
+
+  # ★ 三个头：P2(13)、P3(16)、P4(19)；没有 P5
+  - [[13, 16, 19], 1, Detect, [nc]]
